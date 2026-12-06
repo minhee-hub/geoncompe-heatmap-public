@@ -13,11 +13,19 @@ def _font_path() -> Path | None:
         Path(r"C:\Windows\Fonts\malgun.ttf"),
         Path(r"C:\Windows\Fonts\malgunbd.ttf"),
         Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"),
+        Path("/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf"),
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
     ]
     for path in candidates:
         if path.exists():
             return path
+    for root in (Path("/usr/share/fonts"), Path("/usr/local/share/fonts")):
+        if not root.exists():
+            continue
+        for path in root.rglob("*.ttf"):
+            name = path.name.lower()
+            if "nanum" in name or "gothic" in name or "noto" in name:
+                return path
     return None
 
 

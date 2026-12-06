@@ -58,6 +58,7 @@ class LiveSession:
         self._frames = 0
         self._sink = None
         self._map_sink = None
+        self._last_frame = None
         self._summary: dict | None = None
         self._lock = threading.Lock()
         self._latest: tuple[float, np.ndarray] | None = None
@@ -189,6 +190,7 @@ class LiveSession:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         if self._sink is None:
             self._sink = VideoSink(self.output_dir / "annotated.mp4", self.fps, (result.frame.shape[1], result.frame.shape[0]))
+        self._last_frame = result.frame
         self._sink.write(result.frame)
         if result.minimap is not None:
             if self._map_sink is None:
@@ -212,8 +214,14 @@ class LiveSession:
             self._sink.close()
         if self._map_sink is not None:
             self._map_sink.close()
-        from sitewatch.media import transcode_h264
+        if self._last_frame is not None:
+            from sitewatch.media import write_image
+
+            write_image(self.output_dir / "annotated_last.png", self._last_frame)
+        from sitewatch.media import release_runtime, transcode_h264
         from sitewatch.pipeline import _write_report
+
+        release_runtime(self.pipeline)
 
         video_path = self.output_dir / "annotated.mp4"
         if video_path.exists():

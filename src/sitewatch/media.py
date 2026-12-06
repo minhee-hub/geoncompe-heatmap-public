@@ -82,19 +82,38 @@ class VideoSink:
         self.close()
 
 
-def ffmpeg_executable() -> str | None:
-    """시스템 ffmpeg가 없으면 함께 설치한 실행 파일을 쓴다."""
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
+def ffmpeg_candidates() -> list[str]:
+    """브라우저용 H.264를 만들 수 있는 ffmpeg를 순서대로 찾는다."""
+    candidates: list[str] = []
+    system = shutil.which("ffmpeg")
+    if system:
+        candidates.append(system)
     try:
         from imageio_ffmpeg import get_ffmpeg_exe
     except ImportError:
-        return None
+        return candidates
     try:
-        return get_ffmpeg_exe()
-    except RuntimeError:
-        return None
+        bundled = get_ffmpeg_exe()
+    except (RuntimeError, OSError):
+        bundled = None
+    if bundled and bundled not in candidates:
+        candidates.append(bundled)
+    return candidates
+
+
+def ffmpeg_executable() -> str | None:
+    """시스템 ffmpeg가 없으면 함께 설치한 실행 파일을 쓴다."""
+    found = ffmpeg_candidates()
+    return found[0] if found else None
+
+
+def _ensure_executable(path: str) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, os.stat(path).st_mode | 0o755)
+    except OSError:
+        return
 
 
 def _already_h264(path: Path) -> bool:
@@ -109,62 +128,95 @@ def _already_h264(path: Path) -> bool:
     return b"avc1" in sample or b"avcC" in sample
 
 
+def browser_mp4(path: str | Path) -> bool:
+    """크롬이 재생할 수 있는 H.264 mp4인지 확인한다."""
+    target = Path(path)
+    return target.exists() and target.stat().st_size > 0 and _already_h264(target)
+
+
 def transcode_h264(path: str | Path, crf: int | None = None) -> bool:
     """브라우저에서 재생되도록 mp4v 영상을 H.264로 다시 담는다."""
-    ffmpeg = ffmpeg_executable()
-    if not ffmpeg:
-        return False
     target = Path(path)
     if not target.exists() or target.stat().st_size == 0:
         return False
     if _already_h264(target):
         return True
+    candidates = ffmpeg_candidates()
+    if not candidates:
+        return False
     source = target
     copied = None
     if not _ascii_path(target):
         copied = Path(tempfile.gettempdir()) / f"sitewatch_{uuid.uuid4().hex}.mp4"
         shutil.copy(target, copied)
         source = copied
-    temporary = Path(tempfile.gettempdir()) / f"sitewatch_{uuid.uuid4().hex}.h264.mp4"
-    command = [
-        ffmpeg,
-        "-y",
-        "-i",
-        str(source),
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-movflags",
-        "+faststart",
-    ]
-    if crf is not None:
-        command.extend(["-crf", str(int(crf)), "-tune", "animation"])
-    command.append(str(temporary))
-    try:
-        result = subprocess.run(command, capture_output=True, check=False)
-    except OSError:
-        result = None
-    if copied is not None and copied.exists():
-        copied.unlink()
-    if result is None or result.returncode != 0 or not temporary.exists() or temporary.stat().st_size == 0:
+    encoded = False
+    for ffmpeg in candidates:
+        _ensure_executable(ffmpeg)
+        temporary = Path(tempfile.gettempdir()) / f"sitewatch_{uuid.uuid4().hex}.h264.mp4"
+        command = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(source),
+            "-threads",
+            "1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-movflags",
+            "+faststart",
+        ]
+        if crf is not None:
+            command.extend(["-crf", str(int(crf)), "-tune", "animation"])
+        command.append(str(temporary))
+        try:
+            result = subprocess.run(command, capture_output=True, check=False)
+        except OSError:
+            result = None
+        if result is not None and result.returncode == 0 and temporary.exists() and temporary.stat().st_size > 0:
+            try:
+                os.replace(temporary, target)
+            except OSError:
+                try:
+                    if target.exists():
+                        target.unlink()
+                    shutil.move(str(temporary), str(target))
+                except OSError:
+                    if temporary.exists():
+                        temporary.unlink()
+                    continue
+            encoded = True
+            break
         if temporary.exists():
             temporary.unlink()
-        return False
+    if copied is not None and copied.exists():
+        copied.unlink()
+    return encoded
+
+
+def release_runtime(pipeline) -> None:
+    """변환 전에 검출 모델이 잡고 있던 메모리를 돌려준다."""
+    detector = getattr(pipeline, "detector", None)
+    close = getattr(detector, "close", None)
+    if callable(close):
+        close()
+    import gc
+
+    gc.collect()
+    if os.name == "nt":
+        return
     try:
-        os.replace(temporary, target)
-    except OSError:
-        try:
-            if target.exists():
-                target.unlink()
-            shutil.move(str(temporary), str(target))
-        except OSError:
-            if temporary.exists():
-                temporary.unlink()
-            return False
-    return True
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        return
 
 
 class Capture:

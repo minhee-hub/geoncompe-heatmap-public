@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from sitewatch.config import load_config, level_label
 from sitewatch.geometry import calibration_homography, calibration_plane, calibration_scale, segment_meters
 from sitewatch.live import LiveSession, live_imgsz
-from sitewatch.media import Capture, first_frame
+from sitewatch.media import Capture, browser_mp4, first_frame
 from sitewatch.pipeline import Pipeline, analyze_source
 from sitewatch.youtube import is_youtube, prepare_source
 
@@ -314,7 +314,7 @@ def _detector():
     from sitewatch.detector import YoloeDetector
 
     detector = st.session_state.get("detector")
-    if detector is None:
+    if detector is None or getattr(detector, "model", None) is None:
         detector = YoloeDetector(CONFIG)
         st.session_state.detector = detector
     return detector
@@ -730,18 +730,25 @@ def _show_result(summary: dict) -> None:
         st.caption(RELATIVE_FLOOR)
     elif summary.get("floor_width_m"):
         st.caption(f"바닥 가로 {summary['floor_width_m']:.1f}m, 세로 {summary['floor_height_m']:.1f}m. 입력한 실측으로 평면도와 위험 반경을 그립니다.")
+    note = "인식이 끝난 영상과 같은 비율입니다. 위험이 있던 자리는 영상 끝까지 남아 쌓입니다."
+    plan_caption = _plan_caption(summary)
     video = summary.get("video")
     map_video = summary.get("minimap_video")
-    has_video = bool(video and Path(video).exists())
-    has_map_video = bool(map_video and Path(map_video).exists())
-    if has_video and has_map_video:
-        _show_synced(Path(video), Path(map_video), _plan_caption(summary))
+    video_ok = bool(video and browser_mp4(video))
+    map_ok = bool(map_video and browser_mp4(map_video))
+    if video_ok:
+        _section("분석 영상")
+        st.video(video)
+        st.caption(note)
     else:
-        if has_video:
-            _show_synced(Path(video), None, "")
-        _show_section(summary.get("minimap"), "평면도", _plan_caption(summary))
-        if summary.get("minimap") and not has_map_video:
-            st.caption("지금 보이는 평면도는 분석이 끝난 마지막 장면입니다. 점이 영상과 함께 움직이려면 분석을 다시 실행해 주세요.")
+        _show_section(summary.get("annotated_last"), "분석 영상", note)
+    if map_ok:
+        _section("평면도")
+        st.video(map_video, muted=True)
+        st.caption(plan_caption)
+        if video_ok:
+            _sync_players()
+    _show_section(summary.get("minimap"), "평면도" if not map_ok else "평면도 마지막 장면", plan_caption)
     _show_section(summary.get("heatmap_overlap"), "히트맵", "겹침 히트맵")
     _show_alert(summary)
     _section("사건 목록")
@@ -783,22 +790,6 @@ def _show_alert(summary: dict) -> None:
     st.write(summary.get("alert_limit", ""))
 
 
-def _media_url(path: Path, coordinates: str) -> str:
-    from streamlit import runtime
-
-    return runtime.get_instance().media_file_mgr.add(str(path), "video/mp4", coordinates, file_name=path.name)
-
-
-def _video_ratio(path: Path) -> float:
-    capture = cv2.VideoCapture(str(path))
-    width = float(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    height = float(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    capture.release()
-    if width <= 0 or height <= 0:
-        return 0.56
-    return height / width
-
-
 def _plan_caption(summary: dict) -> str:
     if summary.get("relative_floor"):
         return "위에서 본 상대 위치입니다. 점은 발 위치이고, 색이 쌓인 곳은 위험이 있던 자리입니다. " + RELATIVE_FLOOR
@@ -807,52 +798,57 @@ def _plan_caption(summary: dict) -> str:
     return "위에서 본 평면도입니다. 점은 발 위치이고, 색이 쌓인 곳은 위험이 있던 자리입니다."
 
 
-def _show_synced(video: Path, plan: Path | None, plan_caption: str) -> None:
-    main_url = _media_url(video, f"sync-main-{video}")
-    plan_url = _media_url(plan, f"sync-plan-{plan}") if plan is not None else ""
-    ratio = _video_ratio(video) + (_video_ratio(plan) if plan is not None else 0)
-    height = int(740 * ratio + (280 if plan is not None else 140))
-    note = "인식이 끝난 영상과 같은 비율입니다. 위험이 있던 자리는 영상 끝까지 남아 쌓입니다."
-    plan_block = ""
-    if plan is not None:
-        plan_block = (
-            f'<h2>평면도</h2><video id="plan" src="{plan_url}" muted playsinline></video><p>{plan_caption}</p>'
-        )
-    page = f"""
-<style>
-  html, body {{ margin: 0; background: transparent; font-family: "Malgun Gothic", sans-serif; }}
-  h2 {{ margin: 0 0 8px; font-size: 1.2rem; font-weight: 700; color: #1f2933; letter-spacing: -0.02em; }}
-  h2 + h2, video + h2 {{ margin-top: 8px; }}
-  video {{ width: 100%; display: block; border-radius: 8px; background: #111; }}
-  #plan {{ background: #f6f4ef; }}
-  p {{ margin: 8px 2px 18px; color: #31404a; font-size: 15px; line-height: 1.45; }}
-</style>
-<h2>분석 영상</h2>
-<video id="main" src="{main_url}" controls playsinline></video>
-<p>{note}</p>
-{plan_block}
+def _sync_players() -> None:
+    components.html(
+        """
 <script>
-const main = document.getElementById("main");
-const plan = document.getElementById("plan");
-function align() {{
-  if (!plan) return;
-  if (Math.abs(main.currentTime - plan.currentTime) > 0.08) plan.currentTime = main.currentTime;
-}}
-main.addEventListener("play", () => {{
-  if (plan) {{ plan.playbackRate = main.playbackRate; align(); plan.play(); }}
-}});
-main.addEventListener("pause", () => {{ if (plan) plan.pause(); }});
-main.addEventListener("seeking", align);
-main.addEventListener("seeked", align);
-main.addEventListener("timeupdate", () => {{
-  if (plan && !main.paused && plan.paused) plan.play();
-  if (plan && Math.abs(main.currentTime - plan.currentTime) > 0.2) align();
-}});
-main.addEventListener("ratechange", () => {{ if (plan) plan.playbackRate = main.playbackRate; }});
-main.addEventListener("ended", () => {{ if (plan) plan.pause(); }});
+(function () {
+  try {
+    const doc = window.parent.document;
+    function pair() {
+      const all = Array.from(doc.querySelectorAll("video"));
+      if (all.length < 2) return null;
+      return [all[all.length - 2], all[all.length - 1]];
+    }
+    function bind() {
+      const found = pair();
+      if (!found) return;
+      const main = found[0];
+      const plan = found[1];
+      if (main.dataset.swSync === "1") return;
+      main.dataset.swSync = "1";
+      plan.muted = true;
+      function align() {
+        if (Math.abs(main.currentTime - plan.currentTime) > 0.08) plan.currentTime = main.currentTime;
+      }
+      function play(video) {
+        const pending = video.play();
+        if (pending && pending.catch) pending.catch(function () {});
+      }
+      main.addEventListener("play", function () {
+        plan.playbackRate = main.playbackRate;
+        align();
+        play(plan);
+      });
+      main.addEventListener("pause", function () { plan.pause(); });
+      main.addEventListener("seeking", align);
+      main.addEventListener("seeked", align);
+      main.addEventListener("timeupdate", function () {
+        if (!main.paused && plan.paused) play(plan);
+        if (Math.abs(main.currentTime - plan.currentTime) > 0.2) align();
+      });
+      main.addEventListener("ratechange", function () { plan.playbackRate = main.playbackRate; });
+      main.addEventListener("ended", function () { plan.pause(); });
+    }
+    bind();
+    setTimeout(bind, 400);
+    setTimeout(bind, 1200);
+  } catch (error) {}
+})();
 </script>
-"""
-    components.html(page, height=height, scrolling=False)
+""",
+        height=0,
+    )
 
 
 def _show_watch(slot, frame, minimap) -> None:

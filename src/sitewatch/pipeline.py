@@ -295,9 +295,11 @@ def run_frames(
     events: list[dict] = []
     levels: list[str] = []
     index = 0
+    last_image = None
     try:
         for frame in frames:
             result = pipeline.process(frame, index / float(fps))
+            last_image = result.frame
             if sink is None:
                 sink = VideoSink(output / "annotated.mp4", fps, (result.frame.shape[1], result.frame.shape[0]))
             sink.write(result.frame)
@@ -321,8 +323,11 @@ def run_frames(
             sink.close()
         if map_sink is not None:
             map_sink.close()
-        from sitewatch.media import transcode_h264
+        if last_image is not None:
+            write_image(output / "annotated_last.png", last_image)
+        from sitewatch.media import release_runtime, transcode_h264
 
+        release_runtime(pipeline)
         video_path = output / "annotated.mp4"
         if video_path.exists():
             transcode_h264(video_path)
@@ -379,6 +384,9 @@ def _write_report(output: Path, pipeline: Pipeline, events: list[dict], levels: 
         "video": str(output / "annotated.mp4") if frames else None,
         **heat_paths,
     }
+    last_frame = output / "annotated_last.png"
+    if last_frame.exists():
+        summary["annotated_last"] = str(last_frame)
     if pipeline.minimap is not None and pipeline.minimap.image is not None:
         minimap_path = output / "minimap.png"
         pipeline.minimap.save(minimap_path)

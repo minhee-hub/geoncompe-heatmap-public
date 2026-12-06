@@ -130,6 +130,12 @@ class YoloeDetector:
             )
         return detections
 
+    def close(self) -> None:
+        model = getattr(self, "model", None)
+        self.model = None
+        if model is not None:
+            del model
+
 
 def _to_numpy(value) -> np.ndarray:
     if hasattr(value, "detach"):

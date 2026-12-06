@@ -509,7 +509,8 @@ def _start_youtube(url: str, calibration_mode: str, overlay: bool) -> None:
         if not (info and info.get("is_live")):
             _analyze_youtube(source, calibration_mode, overlay)
             return
-        capture = Capture(source)
+        with st.spinner("유튜브 영상을 여는 중"):
+            capture = Capture(source)
     except RuntimeError as exc:
         st.error(str(exc))
         return
